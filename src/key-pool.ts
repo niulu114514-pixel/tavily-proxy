@@ -16,6 +16,13 @@
 
 export type KeyStatus = "active" | "exhausted";
 
+/** How often the lazy monthly reset may hit D1 (seconds). */
+const MONTHLY_RESET_INTERVAL_SECS = 10 * 60;
+let lastMonthlyResetAt = 0;
+
+/** Only refresh last_used_at when it is older than this (seconds). */
+const LRU_TOUCH_INTERVAL_SECS = 60;
+
 export interface KeyState {
   status: KeyStatus;
   /** Unix seconds of the last time this key was picked. LRU ordering key. */
@@ -152,29 +159,39 @@ export async function resetMonthly(db: D1Database): Promise<void> {
 /**
  * Pick the least-recently-used healthy key. Returns null if none available.
  * Resets monthly-exhausted keys lazily before selecting. Single indexed SELECT
- * + one UPDATE — no list()/get() fan-out like the previous KV implementation.
+ * + at most one UPDATE — no list()/get() fan-out like the previous KV implementation.
  */
 export async function pickBestKey(db: D1Database, excluded: ReadonlySet<string> = new Set()): Promise<string | null> {
   const now = nowSecs();
-  await resetMonthly(db);
+
+  // Throttle the monthly-reset UPDATE: at most once per 10 minutes. It is a
+  // no-op write on every other request, which still burns a D1 write quota.
+  if (now - lastMonthlyResetAt >= MONTHLY_RESET_INTERVAL_SECS) {
+    lastMonthlyResetAt = now;
+    await resetMonthly(db);
+  }
 
   const rows = await db
     .prepare(
-      `SELECT api_key FROM keys
+      `SELECT api_key, last_used_at FROM keys
        WHERE status = 'active' AND cooldown_until <= ?1
        ORDER BY last_used_at ASC, api_key ASC`
     )
     .bind(now)
-    .all<{ api_key: string }>();
+    .all<{ api_key: string; last_used_at: number }>();
 
   const row = rows.results.find((candidate) => !excluded.has(candidate.api_key));
 
   if (!row) return null;
 
-  await db
-    .prepare(`UPDATE keys SET last_used_at = ?1 WHERE api_key = ?2`)
-    .bind(now, row.api_key)
-    .run();
+  // Only refresh LRU bookkeeping when it is actually stale: one D1 write per
+  // request is the main quota consumer on the hot path.
+  if (now - (row.last_used_at ?? 0) >= LRU_TOUCH_INTERVAL_SECS) {
+    await db
+      .prepare(`UPDATE keys SET last_used_at = ?1 WHERE api_key = ?2`)
+      .bind(now, row.api_key)
+      .run();
+  }
 
   return row.api_key;
 }
